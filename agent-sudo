@@ -1,0 +1,164 @@
+#!/bin/bash
+# agent-sudo — scoped privilege escalation for AI agents
+#
+# Usage: agent-sudo <command> [args...]
+#        agent-sudo --help
+#        agent-sudo --list
+#
+# Checks if <command> is in the allowlist, verifies it's root-owned,
+# logs the invocation, then runs it. Rejects everything else.
+#
+# The agent just runs:
+#   agent-sudo <command> [args...]
+#
+# If not already root, auto-elevates via sudo (sudoers permits this
+# without a password). The agent never types "sudo" directly.
+
+set -e
+
+INSTALL_DIR="/opt/agent-sudo"
+ALLOWED_DIR="$INSTALL_DIR/allowed.d"
+LOG_FILE="$INSTALL_DIR/log/agent-sudo.log"
+
+# ── Help and list (work without root — agents can use these) ──
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    echo "agent-sudo — scoped privilege escalation for AI agents"
+    echo ""
+    echo "Usage:"
+    echo "  agent-sudo <command> [args...]   Run an allowed command as root"
+    echo "  agent-sudo --list                List all allowed commands"
+    echo "  agent-sudo --help                Show this help"
+    echo ""
+    echo "Allowed commands are defined in $ALLOWED_DIR/*.conf"
+    echo "Audit log: $LOG_FILE"
+    echo ""
+    echo "If a command is rejected, ask the user to add it with:"
+    echo "  sudo agent-sudo-manage add <project> <command-path>"
+    exit 0
+fi
+
+if [ "${1:-}" = "--list" ]; then
+    if [ ! -d "$ALLOWED_DIR" ]; then
+        echo "No allowlist directory found at $ALLOWED_DIR"
+        exit 0
+    fi
+    found=false
+    for conf in "$ALLOWED_DIR"/*.conf; do
+        [ -f "$conf" ] || continue
+        project="$(basename "$conf" .conf)"
+        while IFS= read -r line; do
+            line="${line%%#*}"
+            line="${line// /}"
+            [ -z "$line" ] && continue
+            echo "$project: $line"
+            found=true
+        done < "$conf"
+    done
+    if [ "$found" = false ]; then
+        echo "No commands are currently allowed."
+        echo "Ask the user to add commands with: sudo agent-sudo-manage add <project> <command-path>"
+    fi
+    exit 0
+fi
+
+# ── Everything below requires root ──
+
+# Who invoked us (the real user, not root)
+CALLER="${SUDO_USER:-$(whoami)}"
+
+log_entry() {
+    local status="$1"
+    shift
+    local timestamp
+    timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "[$timestamp] $status $CALLER: $*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+die() {
+    local msg="$1"
+    shift
+    echo "agent-sudo: $msg" >&2
+    echo "  To request access, ask the user to run:" >&2
+    echo "  sudo agent-sudo-manage add <project> <command-path>" >&2
+    log_entry "DENIED" "$msg" "$@"
+    exit 1
+}
+
+# ── Validate invocation ──
+
+if [ "$EUID" -ne 0 ]; then
+    # Auto-elevate: the sudoers entry allows this user to run agent-sudo as root
+    # without a password. Re-exec through sudo so the agent never types "sudo".
+    # Sudoers only permits: sudo /opt/agent-sudo/agent-sudo *
+    # — the agent can't sudo anything else.
+    exec sudo /opt/agent-sudo/agent-sudo "$@"
+fi
+
+if [ $# -eq 0 ]; then
+    echo "agent-sudo: no command specified" >&2
+    echo "Usage: agent-sudo <command> [args...]" >&2
+    echo "       agent-sudo --list    (see allowed commands)" >&2
+    echo "       agent-sudo --help    (show help)" >&2
+    exit 1
+fi
+
+COMMAND="$1"
+shift
+
+# ── Resolve to absolute path ──
+
+if [[ "$COMMAND" != /* ]]; then
+    die "command must be an absolute path: $COMMAND"
+fi
+
+# Resolve symlinks to get the real path
+RESOLVED="$(readlink -f "$COMMAND" 2>/dev/null || true)"
+if [ -z "$RESOLVED" ]; then
+    die "command not found: $COMMAND"
+fi
+
+if [ ! -f "$RESOLVED" ]; then
+    die "command not found: $COMMAND"
+fi
+
+if [ ! -x "$RESOLVED" ]; then
+    die "command not executable: $COMMAND"
+fi
+
+# ── Check allowlist ──
+
+ALLOWED=false
+
+if [ -d "$ALLOWED_DIR" ]; then
+    for conf in "$ALLOWED_DIR"/*.conf; do
+        [ -f "$conf" ] || continue
+        while IFS= read -r line; do
+            # Skip comments and blank lines
+            line="${line%%#*}"
+            line="${line// /}"
+            [ -z "$line" ] && continue
+            if [ "$line" = "$RESOLVED" ] || [ "$line" = "$COMMAND" ]; then
+                ALLOWED=true
+                break 2
+            fi
+        done < "$conf"
+    done
+fi
+
+if [ "$ALLOWED" != true ]; then
+    die "command not allowed: $COMMAND"
+fi
+
+# ── Verify root ownership ──
+# Prevents an agent from replacing an allowed script with its own code
+
+OWNER="$(stat -c '%U' "$RESOLVED")"
+if [ "$OWNER" != "root" ]; then
+    die "command not owned by root ($OWNER owns $RESOLVED): $COMMAND"
+fi
+
+# ── Log and execute ──
+
+log_entry "ALLOWED" "$COMMAND" "$@"
+exec "$RESOLVED" "$@"
